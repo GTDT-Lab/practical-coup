@@ -37,19 +37,25 @@ where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGC
 
 ## Running An Example Experiment 
 
+We walk through how to make one comparison. Reproducing the full results is then just a matter of repeating this with different arguments. 
 
 Use COUP to configure the `lingeling` solver on the `SWGCP` instance set using a Pareto utility function:
 ```
 python coup_runner.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/ --runid=coup_lingeling_SWGCP_seed0 --u='u_pareto k0=0.01 a=1.0' --seed=0
 ```
+
 Run SMAC under the same conditions:
 ```
 python smac_runner.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/ --runid=smac_lingeling_SWGCP_seed0 --u='u_pareto k0=0.01 a=1.0' --seed=0
 ```
 
-Having done this for 20 seeds and all four solvers  
+Validate the results; compare the performance of each incumbent configuration returned over time:
+```
+python validate.py coup_lingeling_SWGCP_seed0 
+python validate.py smac_lingeling_SWGCP_seed0 
+```
 
-
+Having done this for 20 seeds and all four solvers, we plot the results:
 ```
 python compare_runs.py --runtags coup smac --instancesets SWGCP
 ```
