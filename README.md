@@ -1,5 +1,8 @@
 # COUP - Continuous, Optimistic Utilitarian Procrastination 
 
+Basic what it is. Refer to journal paper/thesis ...
+
+## Setup 
 
 ### ACLib
 
@@ -23,13 +26,34 @@ tar xvfz YYY.tar.gz
 where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGCP`.
 
 
-## SMAC .. 
+### SMAC .. 
 
 
-## derive utility functions, sample runtime data ...
+### derive utility functions, sample runtime data / bad start configs ...
 
 
-## SATCOMP DATA ... 
+### SATCOMP DATA ... 
+
+## Running An Example Experiment 
 
 
-a
+
+```
+python coup_runner.py ../aclib2/target_algorithms/sat/spear/Spear-32_1.2.1 ../aclib2/instances/sat/data/SWGCP/ --runid=coup --u='u_pareto k0=0.01 a=1.0' --seed=0
+```
+
+```
+python smac_runner.py ../aclib2/target_algorithms/sat/spear/Spear-32_1.2.1 ../aclib2/instances/sat/data/SWGCP/ --runid=smac --u='u_pareto k0=0.01 a=1.0' --seed=0
+```
+
+Having done this for 20 seeds ... 
+
+Plot comparison for all four solvers: 
+
+```
+python compare_runs.py --runtags coup smac --instancesets SWGCP
+```
+
+
+
+
