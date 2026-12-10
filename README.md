@@ -27,22 +27,16 @@ tar xvfz YYY.tar.gz
 ```
 where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGCP`.
 
-
 ### SMAC 
 Unzip the `smac.zip` file into the repo directory. 
 
 ### Runsolver 
 Unzip the `runsolver.zip` file in the parent directory and the executable should be available at `runsolver/runsolverx64/runsolver`. 
 
-
 ### derive utility functions, sample runtime data / bad start configs ...
 
 
-### SATCOMP DATA ... 
-
-
-
-## Running An Example Experiment 
+## Running An Example ACLib Experiment 
 
 We walk through how to make one comparison. Reproducing the full results is then just a matter of repeating this with different arguments. 
 
@@ -62,6 +56,11 @@ Having done this for 20 seeds and all 4 solvers, we plot the results:
 ```
 python compare_runs.py --runtags coup smac --instancesets SWGCP
 ```
+
+
+## International SAT Competition Experiments
+
+
 
 
 
