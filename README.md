@@ -4,6 +4,8 @@ Basic what it is. Refer to journal paper/thesis ...
 
 ## Setup 
 
+... 
+
 ### ACLib
 
 Download ACLib (into the repo's parent directory):
@@ -28,7 +30,7 @@ where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGC
 
 ### SMAC .. 
 
-### Runsolver 
+### Runsolver  .. 
 
 ### derive utility functions, sample runtime data / bad start configs ...
 
@@ -51,7 +53,7 @@ python validate.py coup_lingeling_SWGCP_seed0
 python validate.py smac_lingeling_SWGCP_seed0 
 ```
 
-Having done this for 20 seeds and all four solvers, we plot the results:
+Having done this for 20 seeds and all 4 solvers, we plot the results:
 ```
 python compare_runs.py --runtags coup smac --instancesets SWGCP
 ```
