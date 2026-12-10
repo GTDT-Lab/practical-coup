@@ -1,10 +1,10 @@
 # COUP - Continuous, Optimistic Utilitarian Procrastination 
 
-Basic what it is. Refer to journal paper/thesis ...
+COUP is a utilitarian algorithm configuration procedure that offers theoretical guarantees. 
 
 ## Setup 
 
-... 
+The following basic elements are required. 
 
 ### ACLib
 
@@ -33,7 +33,21 @@ Unzip the `smac.zip` file into the repo directory.
 ### Runsolver 
 Unzip the `runsolver.zip` file in the parent directory and the executable should be available at `runsolver/runsolverx64/runsolver`. 
 
-### derive utility functions, sample runtime data / bad start configs ...
+
+### ... derive utility functions, sample runtime data / bad start configs ...
+
+
+```
+python sample_runtime_data.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/
+```
+
+
+Specific utility functions and parameters used ... 
+```
+python derive_utility_functions.py
+```
+
+
 
 
 ## Running An Example ACLib Experiment 
