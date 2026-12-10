@@ -28,6 +28,7 @@ where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGC
 
 ### SMAC .. 
 
+### Runsolver 
 
 ### derive utility functions, sample runtime data / bad start configs ...
 
@@ -37,18 +38,17 @@ where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGC
 ## Running An Example Experiment 
 
 
-
+Use COUP to configure the `lingeling` solver on the `SWGCP` instance set using a Pareto utility function:
 ```
-python coup_runner.py ../aclib2/target_algorithms/sat/spear/Spear-32_1.2.1 ../aclib2/instances/sat/data/SWGCP/ --runid=coup --u='u_pareto k0=0.01 a=1.0' --seed=0
+python coup_runner.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/ --runid=coup_lingeling_SWGCP_seed0 --u='u_pareto k0=0.01 a=1.0' --seed=0
+```
+Run SMAC under the same conditions:
+```
+python smac_runner.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/ --runid=smac_lingeling_SWGCP_seed0 --u='u_pareto k0=0.01 a=1.0' --seed=0
 ```
 
-```
-python smac_runner.py ../aclib2/target_algorithms/sat/spear/Spear-32_1.2.1 ../aclib2/instances/sat/data/SWGCP/ --runid=smac --u='u_pareto k0=0.01 a=1.0' --seed=0
-```
+Having done this for 20 seeds and all four solvers  
 
-Having done this for 20 seeds ... 
-
-Plot comparison for all four solvers: 
 
 ```
 python compare_runs.py --runtags coup smac --instancesets SWGCP
