@@ -60,7 +60,7 @@ python compare_runs.py --runtags coup smac --instancesets SWGCP
 
 ## International SAT Competition Experiments
 
-
+Data from the 2022 International SAT Competition is available from  `https://satcompetition.github.io/2022/downloads/sc2022-detailed-results.zip'
 
 
 
