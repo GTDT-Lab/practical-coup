@@ -28,14 +28,19 @@ tar xvfz YYY.tar.gz
 where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGCP`.
 
 
-### SMAC .. 
+### SMAC 
+Unzip the `smac.zip` file into the repo directory. 
 
-### Runsolver  .. 
+### Runsolver 
+Unzip the `runsolver.zip` file in the parent directory and the executable should be available at `runsolver/runsolverx64/runsolver`. 
+
 
 ### derive utility functions, sample runtime data / bad start configs ...
 
 
 ### SATCOMP DATA ... 
+
+
 
 ## Running An Example Experiment 
 
