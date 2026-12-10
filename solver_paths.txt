@@ -1,0 +1,5 @@
+../aclib2/target_algorithms/sat/spear/Spear-32_1.2.1
+../aclib2/target_algorithms/sat/cryptominisat-cssc14/cryptominisat
+../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling
+../aclib2/target_algorithms/sat/glucose-syrup-41/glucose_static
+

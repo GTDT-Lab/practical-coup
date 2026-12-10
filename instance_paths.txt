@@ -1,0 +1,17 @@
+../aclib2/instances/sat/data/CBMC/CBMC_LIN_S4/
+../aclib2/instances/sat/data/CBMC/CBMC_LIN_S5/
+../aclib2/instances/sat/data/CBMC/CBMC_LIN_S6/
+../aclib2/instances/sat/data/SWV-Calysto/DSPAM_v3.6.5__v1.1/
+../aclib2/instances/sat/data/SWV-Calysto/GZIP_v1.2.4__v1.1/
+../aclib2/instances/sat/data/SWV-Calysto/HSAT/
+../aclib2/instances/sat/data/SWV-Calysto/WINE_v0.9.27__v1.1/
+../aclib2/instances/sat/data/SWV-Calysto/XINETD_v2.3.14__v1.1/
+../aclib2/instances/sat/data/FACTORING/
+../aclib2/instances/sat/data/LABS-CSSC14/instances/Sat_Data/LABS/
+../aclib2/instances/sat/data/QCP/
+../aclib2/instances/sat/data/SWGCP/
+../aclib2/instances/sat/data/circuit_fuzz/
+../aclib2/instances/sat/data/QUEENS-CSSC14/instances/Sat_Data/nqueen/
+../aclib2/instances/sat/data/GI-CSSC14/instances/Sat_Data/GI/
+../aclib2/instances/sat/data/UNSAT-UNIF-K5-CSSC14/instances/Sat_Data/unsat-unif-k5/
+
