@@ -27,27 +27,26 @@ tar xvfz YYY.tar.gz
 ```
 where 'YYY' is the name of the instance set. For example, `YYY` may be `sat_SWGCP`.
 
+
 ### SMAC 
 Unzip the `smac.zip` file into the repo directory. 
+
 
 ### Runsolver 
 Unzip the `runsolver.zip` file in the parent directory and the executable should be available at `runsolver/runsolverx64/runsolver`. 
 
 
-### ... derive utility functions, sample runtime data / bad start configs ...
+### Defining Utility Functions from Pre-training Data
 
-
+Run sampled configurations on sampled instances with different seeds. Here for the `lingeling` solver on the `SWGCP` instance set. 
 ```
 python sample_runtime_data.py ../aclib2/target_algorithms/sat/lingeling-cssc14/lingeling ../aclib2/instances/sat/data/SWGCP/
 ```
 
-
-Specific utility functions and parameters used ... 
+Use the sampled data to derive specific parameter values for the utility functions used in experiments, and to find the worst sampled configuration to use as a starting point: 
 ```
 python derive_utility_functions.py
 ```
-
-
 
 
 ## Running An Example ACLib Experiment 
