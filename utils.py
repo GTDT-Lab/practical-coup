@@ -31,7 +31,7 @@ day_in_s = 60 * 60 * 24
 ################# utility functions #################
 
 def u_satcomp(t, T, c):
-    if t < T:
+    if t <= T:
         return 1 - t / T / c
     else:
         return 0
@@ -86,7 +86,7 @@ def u_backward(t, k0, k1, a):
         return 0
 
 def u_step(t, k0):
-    if t < k0:
+    if t <= k0:
         return 1
     else:
         return 0
@@ -124,6 +124,29 @@ utility_function_by_name = {
     'u_lin': u_lin,
     'u_geometric': u_geometric,
 }
+
+
+def baseline_utility(utility, t, completed):
+    """SMAC and Hyperband train on capped times, with deadlines inclusive.
+
+    An unfinished run has true runtime strictly greater than t. If t is
+    exactly the deadline, it therefore earns zero step or PAR utility.
+    Continuous training utilities retain their value at the observed cap.
+    """
+    if callable(utility):
+        # Hyperband also accepts an arbitrary unary function. With no explicit
+        # deadline, inspect its value immediately to the right of the cap.
+        if not completed and utility(math.nextafter(t, math.inf)) == 0:
+            return 0.0
+        return utility(t)
+
+    fn, params = utility
+    if not completed:
+        if fn is u_step and t == params['k0']:
+            return 0.0
+        if fn is u_satcomp and t == params['T']:
+            return 0.0
+    return fn(t, **params)
 
 
 def u_to_str(utility_function):
