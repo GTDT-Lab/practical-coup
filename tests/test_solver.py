@@ -158,11 +158,10 @@ class CappedRunTests(unittest.TestCase):
 
     @patch("builtins.print")
     @patch("solver.subprocess.run")
-    def test_default_configuration_also_gets_just_two_retries_then_aborts(self, run, _):
+    def test_default_configuration_also_gets_just_two_retries_then_is_skipped(self, run, _):
         run.return_value.stdout = b"Child status: 1\nCPU time (s): 0.5\n"
         on_failure = Mock()
-        with self.assertRaisesRegex(RuntimeError, "3 failed attempts"):
-            run_with_retries(self.solver, *self.args, on_failure=on_failure)
+        self.assertIsNone(run_with_retries(self.solver, *self.args, on_failure=on_failure))
         self.assertEqual(run.call_args_list, [run.call_args] * 3)
         self.assertEqual(self.solver.failures, 3)
         self.assertEqual(on_failure.call_args_list, [call(.5, ANY)] * 3)

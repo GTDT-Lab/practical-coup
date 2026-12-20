@@ -12,7 +12,7 @@ import numpy as np
 
 from bounds import kl_lower, kl_upper, radius
 from coup import COUP
-from solver import Solver
+from solver import FailedRun, Solver
 from utils import config_key
 
 
@@ -133,6 +133,68 @@ class AlgorithmTests(unittest.TestCase):
                     self.assertEqual(s.calls[0][:3], s.calls[2][:3])
                     self.assertEqual(s.calls[2][3], 2)
                 self.assertEqual(c.total_cpu_time, sum(min(runtime, call[-1]) for call in s.calls))
+
+    def test_skip_on_doubling_removes_stale_timeout_and_keeps_other_pairs_aligned(self):
+        s = Synthetic()
+        c = fixed(s)
+        pairs = [c._pair(0, j) for j in range(4)]
+
+        def runtime(config, instance, seed):
+            return [10, 1.5, 5, 3][pairs.index((instance, seed))]
+
+        s.runtime = runtime
+        with patch.object(c, 'select', return_value=[0]):
+            c.step()
+            c.step()
+            self.assertEqual(c.configs[0]['completed'], {1: 1.5})
+            # Force another doubling. Only the earlier timeout needs a rerun.
+            c.U_hat_ucb[0] = c.U_hat_lcb[0]
+
+            def fail_first(config, instance, seed):
+                if (instance, seed) == pairs[0]:
+                    raise FailedRun("missing verdict", .1)
+                return runtime(config, instance, seed)
+
+            s.runtime = fail_first
+            c.step()
+            record = c.configs[0]
+            self.assertEqual(record['skipped'], [dict(pair=pairs[0], cap=4, rerun=True)])
+            self.assertEqual(record['next_draw'], 3)
+            self.assertEqual(record['pairs'], pairs[1:3])
+            self.assertEqual(record['runtimes'], {0: 1.5, 1: 4})
+            self.assertEqual(record['completed'], {0: 1.5})
+            self.assertEqual((c.m[0], c.F_hat[0]), (2, .5))
+            self.assertAlmostEqual(c.U_hat[0], (utility(1.5) + utility(4)) / 2)
+            c.U_hat_ucb[0] = c.U_hat_lcb[0]
+            c.step()
+            self.assertEqual(s.calls[-2:], [(0, *pairs[2], 8), (0, *pairs[3], 8)])
+            self.assertEqual(record['completed'], {0: 1.5, 1: 5, 2: 3})
+            self.assertEqual(record['pairs'], pairs[1:])
+
+    def test_all_skipped_restores_unobserved_bounds_and_still_accepts_next_draw(self):
+        s = Synthetic(lambda *_: 10)
+        c = fixed(s)
+        c.step()
+        c.step()
+        with patch.object(s, 'run_capped', side_effect=FailedRun('failure', .1)) as run:
+            c.step()
+        self.assertEqual(run.call_count, 6)  # a rerun and a fresh draw
+        self.assertEqual((c.k[0], c.m[0]), (2, 0))
+        self.assertEqual((c.LCB[0], c.UCB[0]), (0, 1))
+        self.assertEqual((c.U_hat[0], c.F_hat[0]), (0, 0))
+        self.assertEqual(c.configs[0]['pairs'], [])
+        self.assertEqual(c.configs[0]['runtimes'], {})
+        c.step()
+        self.assertEqual(c.configs[0]['pairs'], [c._pair(0, 2)])
+        self.assertEqual(c.U_hat[0], utility(2))
+
+    def test_model_falls_back_if_no_labels_survive(self):
+        c = algorithm(n0=1, usemodel=True)
+        with patch.object(c.solver, 'run_capped', side_effect=FailedRun('failure', .1)):
+            c.step()
+        self.assertEqual(c.configs[1]['source'], 'random')
+        self.assertEqual(c.configs[0]['next_draw'], 1)
+        self.assertEqual(c.total_cpu_time, 0)
 
     def test_recompute_all_observations_after_each_round(self):
         c = fixed(Synthetic(), 4)
@@ -357,6 +419,35 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(x, y, field)
         self.assertEqual(a.select(), b.select())
         self.assertEqual(a.guarantee(), b.guarantee())
+
+    def test_checkpoint_mid_retry_and_after_failed_rerun_does_not_reset_attempts(self):
+        s = Synthetic(lambda *_: 3)
+        c = fixed(s, savepath=self.path)
+        c.optimize(max_rounds=2)
+        with patch.object(s, 'run_capped', side_effect=FailedRun('failure', .25)) as run:
+            c.optimize(interrupted=lambda: run.call_count == 1)
+            resumed = fixed(s, state=self.checkpoint(), savepath=self.path)
+            resumed.optimize(interrupted=lambda: run.call_count == 3)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(resumed.failed_cpu_time, .75)
+        self.assertEqual(self.checkpoint()['pending'][0]['observations'], [None])
+        final = fixed(s, state=self.checkpoint())
+        final.optimize(max_rounds=3)
+        self.assertEqual(final.configs[0]['pairs'], [final._pair(0, 1)])
+        self.assertEqual(len(final.configs[0]['skipped']), 1)
+        self.assertEqual(final.total_cpu_time, 4)
+
+    def test_version_six_resume_uses_sample_count_as_next_draw(self):
+        c = algorithm()
+        c.step()
+        state = c.get_state()
+        state['version'] = 6
+        for record in state['configs'].values():
+            del record['next_draw'], record['skipped']
+        resumed = algorithm(state=state)
+        resumed.step()
+        c.step()
+        self.assert_same(c, resumed)
 
     def test_budget_during_doubling_then_resume_before_next_sample(self):
         s = Synthetic(lambda *_: 1.5)

@@ -12,7 +12,7 @@ import numpy as np
 from ConfigSpace import Configuration
 
 from bounds import gamma, kl, kl_lower, kl_upper, radius
-from solver import for_coup, input_identity, run_with_retries
+from solver import MAX_ATTEMPTS, for_coup, input_identity, run_with_retries
 from utils import choose_max, safe_save
 
 
@@ -50,7 +50,7 @@ class COUP:
     rerun uses the same pair and must reveal more of the same runtime.
     """
 
-    STATE_VERSION = 6
+    STATE_VERSION = 7
     _bounds = ('U_hat', 'F_hat', 'U_hat_ucb', 'U_hat_lcb', 'F_hat_lcb', 'UCB', 'LCB')
     _history = ('i_stars', 'epsilon_stars', 'epsilon_fulls', 'gammas', 'random_counts',
                 'observation_times_wallclock', 'observation_times_cpu')
@@ -66,7 +66,7 @@ class COUP:
                  started_at=None):
         self._clock = time.monotonic() if started_at is None else started_at
         self._limits = (math.inf, math.inf)
-        if state and state.get('version') != self.STATE_VERSION:
+        if state and state.get('version') not in (6, self.STATE_VERSION):
             raise ValueError("Incompatible COUP checkpoint. Legacy runs lack verified input "
                              "identities or used different selection, solver or reporting rules, "
                              "and cannot be resumed. Use a new run ID.")
@@ -112,6 +112,9 @@ class COUP:
             # All stored configurations share one space. Check it just once.
             verified = None
             for i, record in self.configs.items():
+                # Version 6 could stop on a failure but never skipped a draw.
+                if state['version'] == 6:
+                    record.update(next_draw=self.m[i], skipped=[])
                 config = record['config']
                 if isinstance(config, Configuration):
                     if config.config_space is not verified:
@@ -183,7 +186,7 @@ class COUP:
             config.config_id = i
         self.configs[i] = dict(config=config, source=source, runtimes={}, completed={},
                                pairs=[], utility_sum=0.0, compensation=0.0,
-                               reruns=0, failures=0)
+                               reruns=0, failures=0, next_draw=0, skipped=[])
         self.is_from_random_sample.append(source == 'random')
         self.m[i], self.k[i] = 0, 1
         for name in self._bounds:
@@ -192,6 +195,8 @@ class COUP:
         self.n += 1
 
     def _propose(self):
+        if not any(self.m.values()):
+            return None  # No training labels if every request so far was skipped.
         # Training is stateless between additions. Restarting a pending
         # proposal reconstructs its own three streams from the same index.
         from model import Model
@@ -294,22 +299,31 @@ class COUP:
         i, cap = pull['i'], pull['cap']
         j = pull['jobs'][len(pull['observations'])]
         config = self.configs[i]
-        pair = config['pairs'][j] if j < self.m[i] else self._pair(i, j)
+        rerun = j < self.m[i]
+        pair = config['pairs'][j] if rerun else self._pair(i, config['next_draw'])
         index, seed = pair
 
         def failed(cpu, elapsed):
             config['failures'] += 1
             self.failed_cpu_time += cpu
             self.failed_wallclock_time += elapsed
-            if stop():
+            pull['failed_attempts'] = pull.get('failed_attempts', 0) + 1
+            if pull['failed_attempts'] < MAX_ATTEMPTS and stop():
                 raise _Interrupted
 
         with self._external_call():
-            runtime, completed = run_with_retries(
-                self.solver, config['config'], self.instances[index], seed, cap, on_failure=failed)
+            result = run_with_retries(
+                self.solver, config['config'], self.instances[index], seed, cap,
+                on_failure=failed, previous_failures=pull.get('failed_attempts', 0))
+            pull.pop('failed_attempts', None)
+            if result is None:
+                config['skipped'].append(dict(pair=pair, cap=cap, rerun=rerun))
+                pull['observations'].append(None)
+                return
+            runtime, completed = result
             if not (0 <= runtime <= cap and (completed or runtime == cap)):
                 raise ValueError("Solver returned an inconsistent capped observation")
-        if j < self.m[i] and runtime <= self.k[i]:
+        if rerun and runtime <= self.k[i]:
             # A previously unfinished sample cannot subsequently finish at
             # or below its old cap under the paper's fixed-runtime assumption.
             if not self.rerun_conflicts:
@@ -318,7 +332,7 @@ class COUP:
             self.rerun_conflicts += 1
         # These diagnostics count returned calls, including a completed
         # prefix of a pending pull. Resumption must not count them again.
-        if j < self.m[i]:
+        if rerun:
             config['reruns'] += 1
         measured = getattr(self.solver, 'last_cpu_time', None)
         self.total_cpu_time += runtime if measured is None else measured
@@ -328,24 +342,46 @@ class COUP:
     def _apply(self, pull):
         i, cap = pull['i'], pull['cap']
         config = self.configs[i]
-        for j, (pair, t, completed) in zip(pull['jobs'], pull['observations']):
+        # The final job consumes a new draw even if it supplied no observation.
+        # Its stream position must not depend on how many samples we retained.
+        config['next_draw'] += 1
+        for j, observation in zip(pull['jobs'], pull['observations']):
+            if observation is None:
+                # A failed rerun cannot carry its old timeout into the new mean.
+                config['runtimes'].pop(j, None)
+                continue
+            pair, t, completed = observation
+            if j == self.m[i]:
+                config['pairs'].append(pair)
             config['runtimes'][j] = t
             if completed:
                 config['completed'][j] = t
         # Only the last job is new. Rebuild after every cap change and use
         # compensated summation for the ordinary constant-time update.
-        new_pair, new_time, _ = pull['observations'][-1]
-        config['pairs'].append(new_pair)
-        self.m[i] += 1
         if cap != self.k[i]:
+            if len(config['runtimes']) != len(config['pairs']):
+                # Reindex the surviving pairs together for later cap increases.
+                kept = list(config['runtimes'])
+                config['pairs'] = [config['pairs'][j] for j in kept]
+                config['runtimes'] = {k: config['runtimes'][j] for k, j in enumerate(kept)}
+                config['completed'] = {k: config['completed'][j] for k, j in enumerate(kept)
+                                       if j in config['completed']}
             self.k[i] = cap
             config['utility_sum'] = math.fsum(self._utility(t) for t in config['runtimes'].values())
             config['compensation'] = 0.0
         else:
+            if pull['observations'][-1] is None:
+                return
+            _, new_time, _ = pull['observations'][-1]
             new = self._utility(new_time) - config['compensation']
             total = config['utility_sum'] + new
             config['compensation'] = (total - config['utility_sum']) - new
             config['utility_sum'] = total
+        self.m[i] = len(config['pairs'])
+        if not self.m[i]:
+            for name in self._bounds:
+                getattr(self, name)[i] = 1.0 if name in ('U_hat_ucb', 'UCB') else 0.0
+            return
         self.U_hat[i] = config['utility_sum'] / self.m[i]
         self.F_hat[i] = len(config['completed']) / self.m[i]
         self.update_bounds(i)

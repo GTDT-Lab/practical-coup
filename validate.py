@@ -61,9 +61,11 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
         "training_seed": state.get("seed"), "training_version": state.get("version"),
     }
     if coup:
-        settings["protocol"] = "coup-common-seeds-retry-v1"
+        settings["protocol"] = "coup-common-seeds-skip-v2"
     params = {i: dict(config) for i, config in configs.items()}
     scores = {}
+    skipped = {}
+    skipped_path = savepath + ".skipped"
     if os.path.exists(savepath) and not overwrite:
         if not os.path.exists(settings_path):
             raise ValueError("Missing validation settings. Use --overwrite for a fresh validation.")
@@ -73,6 +75,13 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
             scores = pickle.load(file)
         if settings != previous or any(i not in params or params[i] != old_params.get(i) for i in scores):
             raise ValueError("Validation settings or configurations changed. Use --overwrite.")
+        if coup and scores:
+            if not os.path.exists(skipped_path):
+                raise ValueError("Missing validation skip records. Use --overwrite.")
+            with open(skipped_path, "rb") as file:
+                skipped = pickle.load(file)
+            if not scores.keys() <= skipped.keys():
+                raise ValueError("Incomplete validation skip records. Use --overwrite.")
     elif overwrite:
         # Never pair old scores with new settings, even across an interruption.
         safe_save(scores, savepath)
@@ -84,17 +93,29 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
         # Reuse the same fresh pairs across COUP incumbents, never for selection.
         rng = _validation_rng(seed, 1) if coup else _validation_rng(seed, 1, int(i))
         utilities = []
+        if coup:
+            skipped[i] = []
         for j, instance in enumerate(instances):
             solver_seed = int(rng.integers(100_000_000))
             if coup:
-                t, completed = run_with_retries(solver, config, instance, solver_seed, captime)
+                result = run_with_retries(solver, config, instance, solver_seed, captime)
+                if result is None:
+                    skipped[i].append((instance, solver_seed))
+                    print(f"Skipping config {i} on {instance}, seed={solver_seed} after retries")
+                    continue
+                t, completed = result
             else:
                 t, completed = solver.run_capped(config, instance, solver_seed, captime)
             score = u_fn(t, **u_params) if completed else 0.0
             utilities.append(score)
             print(f"Validating config {i} on instance {j + 1}/{len(instances)} "
                   f"cpu_time={t:.3f}, utility={score:.3f}")
-        scores[i] = float(np.mean(utilities))
+        if coup:
+            # Publish coverage first so a cached score always has its denominator.
+            safe_save(skipped, skipped_path)
+            if skipped[i]:
+                print(f"Config {i}: scored {len(utilities)} of {len(instances)} pairs")
+        scores[i] = float(np.mean(utilities)) if utilities else float('nan')
         safe_save(scores, savepath)
 
     return scores

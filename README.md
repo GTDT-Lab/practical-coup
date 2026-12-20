@@ -37,8 +37,8 @@ instances=../aclib2/instances/sat/data/SWGCP/
 chmod +x "$solver" ../runsolver/runsolverx64/runsolver
 ```
 
-Use a **new run ID**. Earlier COUP checkpoints lack the information needed
-to resume safely. This example includes the solver default and stops training
+Use a **new run ID** for new experiments. COUP can resume version 6 and 7
+training checkpoints. This example includes the solver default and stops training
 at a budget of 60 solver CPU seconds or 120 wall-clock seconds, whichever
 is reached first. COUP checks the budget between calls, so an ongoing
 call can finish after the limit.
@@ -174,10 +174,25 @@ adds no observation and is logged to `solver_failures.txt` during training
 or `validation_failures.txt` during validation in the run directory. Training
 records the excluded time in `failed_cpu_time` and `failed_wallclock_time`.
 
-After three failures training saves a checkpoint with the call pending
-and stops. Investigate before resuming. Validation keeps the scores of
-fully evaluated incumbents. Suspected launch failures, unexplained kills,
-contradictory verdicts and malformed timing reports stop the run immediately.
+After three failures, COUP logs the skipped request and moves on. Training
+records the instance index, seed, cap and rerun flag in each configuration's
+`skipped` list. A fresh draw advances `next_draw` even if it fails. If a
+higher-cap rerun fails, the old timeout drops out of the current statistics.
+Earlier reports and time already spent on genuine timeouts are unchanged.
+The checkpoint preserves progress even between attempts.
+
+Validation skips the pair only for the affected incumbent. It averages
+the remaining scores, including zero for genuine timeouts. With no usable
+pairs the score is `NaN`. The file `validation_data.p.skipped` lists skipped
+(instance, seed) pairs by incumbent. Subtract the number of skips from the
+scheduled sample size to recover each denominator. Report these counts.
+Different omissions can bias the means and invalidate paired comparisons.
+The theoretical bounds need the stated sampling assumptions, which can
+fail when observations are omitted.
+
+Suspected launch failures, unexplained kills, contradictory verdicts and
+malformed timing reports still stop the run. These indicate problems with
+the experiment itself.
 
 ## Reproducibility and interruptions
 
@@ -241,8 +256,9 @@ previous invocation.
 
 Validation samples without replacement from the training pool using separate
 random streams, even when both commands use the same seed. Only COUP uses
-the same instance and solver seed pairs for every incumbent. Keep
-`validation_data.p.settings` with the scores. If validation settings or
+the same scheduled instance and solver seed pairs for every incumbent. Keep
+`validation_data.p.settings` and, for COUP, `validation_data.p.skipped`
+with the scores. If validation settings or
 incumbent parameters change, use a new run or explicitly recompute validation
 with `validate.py RUNID --overwrite`.
 

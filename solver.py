@@ -126,17 +126,17 @@ def for_coup(solver):
 MAX_ATTEMPTS = 3
 
 
-def run_with_retries(solver, config, instance, seed, cap, *, on_failure=None):
-    """Keep the selected draw identical. A failed attempt supplies no observation."""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+def run_with_retries(solver, config, instance, seed, cap, *, on_failure=None,
+                     previous_failures=0):
+    """Return None only when all attempts on the same draw ended without a verdict."""
+    for _ in range(previous_failures, MAX_ATTEMPTS):
         started = time.monotonic()
         try:
             return solver.run_capped(config, instance, seed, cap)
         except FailedRun as error:
             if on_failure is not None:
                 on_failure(error.runtime, time.monotonic() - started)
-            if attempt == MAX_ATTEMPTS:
-                raise RuntimeError(f"COUP stopped after {attempt} failed attempts: {error}") from error
+    return None
 
 
 class Solver():

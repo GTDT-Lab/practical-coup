@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import math
 import os
 import pickle
 import runpy
@@ -290,36 +291,94 @@ class RunnerTests(unittest.TestCase):
             runpy.run_module('validate', run_name='__main__')
         self.assertEqual(command.call_args_list[0], command.call_args_list[1])
         self.assertEqual(self.load('validation_data.p'), {0: 1.0})
+        self.assertEqual(self.load('validation_data.p.skipped'), {0: []})
         self.assertEqual(len((self.run_dir / 'validation_failures.txt').read_text().splitlines()), 1)
 
-    def test_persistent_failures_leave_no_observation_and_restart_on_the_same_pair(self, _):
+    @staticmethod
+    def solver_pair(invocation):
+        seed, instance = invocation.args[0][-2:]
+        return instance, int(seed.removeprefix('--seed='))
+
+    def test_persistent_failure_skips_draw_and_restart_uses_next_pair(self, _):
         failed = Mock(stdout=b"Child status: 1\nCPU time (s): 0.25\n")
         solved = Mock(stdout=b"s SATISFIABLE\nCPU time (s): 1\n")
-        with patch.object(Solver, '_invoke', side_effect=[solved, failed, failed, failed]) as command:
-            with self.assertRaisesRegex(RuntimeError, '3 failed attempts'):
-                coup_runner.main(self.args)
+        # The default fails. Its challenger still runs and finishes the round.
+        with patch.object(Solver, '_invoke', side_effect=[failed] * 3 + [solved]) as command:
+            coup_runner.main([*self.args[:-1], '--max_cpu_time=1'])
         state = self.load()
-        attempt = command.call_args
-        self.assertEqual(command.call_args_list[1:], [attempt] * 3)
-        self.assertEqual(state['pending'][0]['observations'], [])
+        attempt = command.call_args_list[0]
+        self.assertEqual(command.call_args_list[:3], [attempt] * 3)
+        self.assertEqual(command.call_count, 4)
+        self.assertEqual((state['r'], state['pending'], state['m'][1]), (1, [], 1))
         self.assertEqual((state['total_cpu_time'], state['failed_cpu_time']), (1, .75))
-        self.assertEqual((state['m'][1], state['configs'][1]['failures']), (0, 3))
-        with patch.object(Solver, '_invoke', return_value=solved) as resumed:
-            coup_runner.main(self.args)
-        self.assertEqual(resumed.call_args_list, [attempt])
-        state = self.load()
-        self.assertEqual((state['total_cpu_time'], state['failed_cpu_time']), (2, .75))
-        self.assertEqual((state['r'], state['configs'][1]['failures']), (1, 3))
+        self.assertEqual(state['total_capped_time'], 1)
+        record = state['configs'][0]
+        self.assertEqual((state['m'][0], record['failures'], record['next_draw']), (0, 3, 1))
+        self.assertEqual((record['pairs'], record['runtimes'], record['completed']), ([], {}, {}))
+        instance, seed = self.solver_pair(attempt)
+        pair = (state['settings']['instances'].index(instance), seed)
+        self.assertEqual(len(record['skipped']), 1)
+        skipped = record['skipped'][0]
+        self.assertEqual((skipped['pair'], skipped['cap'], skipped['rerun']), (pair, 1, False))
 
-        with patch('sys.argv', ['validate.py', 'trial', '--captime=1']):
+        with patch.object(Solver, '_invoke', return_value=solved) as resumed:
+            coup_runner.main([*self.args[:-1], '--max_cpu_time=3'])
+        state = self.load()
+        resumed_record = state['configs'][0]
+        self.assertEqual((state['total_cpu_time'], state['failed_cpu_time']), (3, .75))
+        self.assertEqual((state['m'][0], resumed_record['next_draw']), (1, 2))
+        self.assertEqual(resumed_record['skipped'], record['skipped'])
+        self.assertNotIn(pair, resumed_record['pairs'])
+        index, seed = resumed_record['pairs'][0]
+        self.assertIn((state['settings']['instances'][index], seed),
+                      [self.solver_pair(c) for c in resumed.call_args_list])
+
+    def test_validation_omits_persistent_failure_only_for_affected_incumbent(self, _):
+        failed = Mock(stdout=b"Child status: 1\nCPU time (s): 0.25\n")
+        timeout = Mock(stdout=b"Maximum CPU time exceeded\nCPU time (s): 1.75\n")
+        solved = Mock(stdout=b"s SATISFIABLE\nCPU time (s): 0.25\n")
+        with patch.object(Solver, '_invoke', side_effect=[timeout, solved]):
+            coup_runner.main([*self.args, '--u=u_step k0=0.5'])
+        self.assertEqual(self.load()['i_stars'], [0, 1])
+        responses = [failed] * 3 + [solved, timeout, solved] + [solved] * 4
+        with patch('sys.argv', ['validate.py', 'trial', '--captime=1']), \
+                patch.object(Solver, '_invoke', side_effect=responses) as commands:
+            runpy.run_module('validate', run_name='__main__')
+        attempts = commands.call_args_list
+        self.assertEqual(attempts[:3], [attempts[0]] * 3)
+        pairs = [self.solver_pair(c) for c in attempts]
+        self.assertEqual(pairs[2:6], pairs[6:])
+        self.assertEqual(self.load('validation_data.p.skipped'), {0: [pairs[0]], 1: []})
+        self.assertEqual(self.load('validation_data.p'), {0: 2 / 3, 1: 1.0})
+
+    def test_validation_all_skipped_is_missing_and_cached_until_overwrite(self, _):
+        coup_runner.main([*self.args[:-1], '--max_cpu_time=0'])
+        failed = Mock(stdout=b"Child status: 1\nCPU time (s): 0.25\n")
+        argv = ['validate.py', 'trial', '--captime=1']
+        with patch('sys.argv', argv):
             with patch.object(Solver, '_invoke', return_value=failed) as commands:
-                with self.assertRaisesRegex(RuntimeError, '3 failed attempts'):
-                    runpy.run_module('validate', run_name='__main__')
-            self.assertFalse((self.run_dir / 'validation_data.p').exists())
-            with patch.object(Solver, '_invoke', return_value=solved) as resumed:
                 runpy.run_module('validate', run_name='__main__')
-            self.assertEqual(resumed.call_args_list[0], commands.call_args)
-            self.assertEqual(self.load('validation_data.p'), {0: 1.0})
+            self.assertEqual(commands.call_count, 12)
+            skipped = [self.solver_pair(c) for c in commands.call_args_list[::3]]
+            self.assertEqual(len(set(skipped)), 4)
+            self.assertTrue(math.isnan(self.load('validation_data.p')[0]))
+            self.assertEqual(self.load('validation_data.p.skipped'), {0: skipped})
+            with patch.object(Solver, '_invoke') as resumed:
+                runpy.run_module('validate', run_name='__main__')
+                resumed.assert_not_called()
+            self.assertTrue(math.isnan(self.load('validation_data.p')[0]))
+            self.assertEqual(self.load('validation_data.p.skipped'), {0: skipped})
+            # A cached score without a matching coverage record is unusable.
+            with (self.run_dir / 'validation_data.p.skipped').open('wb') as file:
+                pickle.dump({}, file)
+            with self.assertRaisesRegex(ValueError, 'overwrite'):
+                runpy.run_module('validate', run_name='__main__')
+        with patch('sys.argv', [*argv, '--overwrite']), patch.object(Solver, '_invoke') as fresh:
+            fresh.return_value.stdout = b"s SATISFIABLE\nCPU time (s): 0.5\n"
+            runpy.run_module('validate', run_name='__main__')
+        self.assertEqual([self.solver_pair(c) for c in fresh.call_args_list], skipped)
+        self.assertEqual(self.load('validation_data.p'), {0: 1.0})
+        self.assertEqual(self.load('validation_data.p.skipped'), {0: []})
 
     def test_cutoff_and_measured_cpu_are_separate_from_utility_cap(self, _):
         # First incumbent times out. Its challenger wins after the budget expires.

@@ -167,8 +167,11 @@ def main(argv=None):
     print(coup.get_configuration(result['i_star']))
     reruns = sum(record['reruns'] for record in coup.configs.values())
     failures = sum(record['failures'] for record in coup.configs.values())
+    skipped = sum(len(record['skipped']) for record in coup.configs.values())
     print(f"Across all sessions: {coup.rerun_conflicts} conflicts in {reruns} reruns, "
-          f"{failures} solver failures.")
+          f"failed attempts: {failures}, observations skipped: {skipped}.")
+    if skipped:
+        print("Skipped observations can bias the reported means and error bounds.")
     if coup.rerun_conflicts:
         print(f"Warning: {coup.rerun_conflicts} reruns contradicted earlier timeouts. "
               "The fixed-runtime assumption failed for this trace.")
