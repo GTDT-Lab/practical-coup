@@ -3,12 +3,17 @@ import math
 import numpy as np
 import xgboost as xgb
 
+from utils import config_key
+
 
 class Model:
     """Bootstrap ensemble used only to propose configurations (Sections 3.6, 5.1)."""
 
+    # The learning rate is XGBoost's default. With 100 boosting rounds a rate
+    # of 0.01 leaves the trees far short of the targets. Predictions are then
+    # compressed and most neighbours of a configuration receive equal scores.
     def __init__(self, u, feature_names, num_models=100, num_bootstrap_samples=None,
-                 num_trees=100, max_depth=3, learning_rate=.01, validation_configs=None,
+                 num_trees=100, max_depth=3, learning_rate=.3, validation_configs=None,
                  seed=None, *, rng=None):
         if seed is not None and rng is not None:
             raise ValueError("Pass either seed or rng")
@@ -73,18 +78,26 @@ class Model:
 
     def propose(self, configs, solver, search_rng, candidate_space,
                 num_best_configs=10, num_random_configs=10000):
-        """Score local optima and a separate pool of random candidates by mean."""
+        """Score local optima and a separate pool of random candidates by mean.
+
+        Return None if the entire search pool is already in the candidate set.
+        Selecting the best old candidate would start a copy with no data.
+        """
         ranked = self.train(configs)
+        solver_name = getattr(solver, 'name', None)
+        existing = {config_key(record['config'], solver_name) for record in configs.values()}
         candidates = []
         for start in ranked[:num_best_configs]:
-            # The neighbour search maximizes the mean. After its first step,
-            # accept further moves only if the ensemble's 95th percentile improves.
-            current = solver.sample_best_neighbour(start, self, rng=search_rng)
+            # The neighbour search maximizes the mean over the neighbours
+            # that are new. After its first step, accept further moves only
+            # if the ensemble's 95th percentile improves.
+            current = solver.sample_best_neighbour(start, self, rng=search_rng, exclude=existing)
             if current is None:
                 continue
             score = np.percentile(self.predict(current, average=False), 95)
             while True:
-                contender = solver.sample_best_neighbour(current, self, rng=search_rng)
+                contender = solver.sample_best_neighbour(current, self, rng=search_rng,
+                                                         exclude=existing)
                 if contender is None:
                     break
                 next_score = np.percentile(self.predict(contender, average=False), 95)
@@ -100,5 +113,10 @@ class Model:
         elif num_random_configs > 1:
             candidates.extend(candidate_space.sample_configuration(size=num_random_configs))
         if not candidates:
-            raise ValueError("No candidate configurations available")
-        return candidates[np.argmax(self.predict(candidates))]
+            return None
+        scores = self.predict(candidates)
+        # A stable sort keeps the first of equal scores in front, as argmax does.
+        for best in np.argsort(-scores, kind='stable'):
+            if config_key(candidates[best], solver_name) not in existing:
+                return candidates[best]
+        return None

@@ -2,14 +2,19 @@ import hashlib
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
+import time
 import numpy as np
 from copy import copy
 from pathlib import Path
 from scipy.stats import truncnorm
 
 from ConfigSpace import ConfigurationSpace, Categorical, Float, Integer, InCondition
+
+from utils import config_key
 
 
 def _digest(path):
@@ -102,12 +107,50 @@ def input_identity(solver, instances):
 
 
 
+class FailedRun(RuntimeError):
+    """The solver returned without a verdict or timeout, with a valid CPU time."""
+
+    def __init__(self, message, runtime):
+        super().__init__(message)
+        self.runtime = runtime
+
+
+def for_coup(solver):
+    """Opt in to COUP's solver protocol without changing a shared solver object."""
+    if isinstance(solver, Solver) and not solver.coup:
+        solver = copy(solver)
+        solver.coup = True
+    return solver
+
+
+MAX_ATTEMPTS = 3
+
+
+def run_with_retries(solver, config, instance, seed, cap, *, on_failure=None):
+    """Keep the selected draw identical. A failed attempt supplies no observation."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            return solver.run_capped(config, instance, seed, cap)
+        except FailedRun as error:
+            if on_failure is not None:
+                on_failure(error.runtime, time.monotonic() - started)
+            if attempt == MAX_ATTEMPTS:
+                raise RuntimeError(f"COUP stopped after {attempt} failed attempts: {error}") from error
+
+
 class Solver():
     """ Class to hold the parameters of different solvers used"""
-    def __init__(self, solver_path, runsolver, seed=None):
+    def __init__(self, solver_path, runsolver, seed=None, *, coup=False):
         self._path = solver_path
         self._runsolver = runsolver
         self._name = Path(solver_path).name
+        self.coup = coup
+        self.last_cpu_time = None
+        self.failures = 0
+        self.failure_log = None  # optional path, one line per such run
+        self.interrupted = None  # optional callable: is this process stopping?
+        self.terminate_requested = None  # urgent stop during a blocking solver call
 
         inf = 1e8 # the largest parameter vaule to use
         min_float_value = 1e-8 # the smallest float value to use
@@ -324,7 +367,9 @@ class Solver():
                 arguments.append(k + "=" + str(v))
             arguments.append("--printsol=0") # suppress printing the solution
         elif self._name == 'lingeling':
-            for k, v in config.items():
+            # CSSC14 applies --plain when it parses it. Keep ConfigSpace's
+            # alphabetical order even for a start supplied as a mapping.
+            for k, v in (sorted(config.items()) if self.coup else config.items()):
                 arguments.append("--" + k + "=" + str(v))
         elif self._name == 'glucose_static':
             for k, v in config.items():
@@ -334,8 +379,97 @@ class Solver():
                     arguments.append(k + "=" + str(v))
         return " ".join(arguments)
 
+    def _command(self, config, instance, seed, captime, timemode):
+        # Glucose requires a positive double. Give logical seed zero its
+        # own value instead of colliding with any positive integer seed.
+        if self._name == 'glucose_static' and seed == 0:
+            seed = 0.5
+        # The bundled runsolver parses its limits as integers. Round upwards
+        # there and apply the requested cap to the actual measured time.
+        return [
+            self._runsolver, f"--{timemode}-limit={math.ceil(captime)}", "--delay=0",
+            self._path, *self.config_string(config).split(),
+            *(arg.format(instance=instance, seed=seed) for arg in self._solver_args),
+        ]
+
+    def _invoke(self, command):
+        """Forward a batch-only SIGTERM to this runsolver, outside the signal handler."""
+        if self.terminate_requested is None:
+            return subprocess.run(command, capture_output=True, check=True)
+        if self.terminate_requested():
+            raise RuntimeError("Interrupted before starting runsolver")
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            while not self.terminate_requested():
+                try:
+                    out, err = child.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                result = subprocess.CompletedProcess(command, child.returncode, out, err)
+                result.check_returncode()
+                return result
+
+            # The bundled runsolver forwards TERM to its solver in a separate
+            # process group. Leave time for a checkpoint before Slurm's KILL.
+            child.terminate()
+            try:
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+            # The context manager closes the pipes and reaps the wrapper.
+            # Never interpret its shutdown output as a solver observation.
+            raise RuntimeError("Interrupted while waiting for runsolver")
+
+    def execute(self, config, instance, seed, captime, timemode="cpu"):
+        """Run once and classify the outcome, without deciding what it means.
+
+        Return ('solved', T, verdict), ('timeout', None, None) or
+        ('failed', T, how the solver ended). Raise if runsolver fails or
+        its report is malformed.
+        """
+        if not math.isfinite(captime) or captime <= 0:
+            raise ValueError("captime must be positive and finite")
+        if timemode not in ("cpu", "wall-clock"):
+            raise ValueError("timemode must be 'cpu' or 'wall-clock'")
+
+        command = self._command(config, instance, seed, captime, timemode)
+        output = self._invoke(command).stdout
+        label = b"CPU" if timemode == "cpu" else b"Real"
+        times = re.findall(rb"(?m)^" + label + rb" time \(s\):[ \t]*(\S+)", output)
+        try:
+            runtime = float(times[-1])
+        except (IndexError, ValueError) as exc:
+            raise RuntimeError(f"Malformed runsolver timing report for {instance}") from exc
+        if not math.isfinite(runtime) or runtime < 0:
+            raise RuntimeError(f"Invalid runsolver time {runtime} for {instance}")
+        self.last_cpu_time = runtime
+        # A limit notice alone can be a truncated report. A complete timeout
+        # takes priority over SIGKILL/SIGTERM issued by runsolver itself.
+        if re.search(rb"(?m)^Maximum (?:CPU|wall clock) time exceeded\b", output):
+            return 'timeout', None, None
+        verdicts = set(re.findall(rb"(?m)^[ \t]*(?:s[ \t]+)?((?:UN)?SATISFIABLE)[ \t\r]*$", output))
+        if len(verdicts) > 1:
+            raise RuntimeError(f"Contradictory solver verdicts for {instance}")
+        if verdicts:
+            return 'solved', runtime, verdicts.pop().decode()
+        ended = re.findall(rb"(?m)^Child (?:status: \d+|ended because it received signal \d+ \(\w+\))",
+                           output)
+        if not ended:
+            raise RuntimeError(f"Incomplete runsolver report for {instance}")
+        ending = ended[-1].decode()
+        # Without a limit notice these can indicate a failed exec, an OOM
+        # kill or a scheduler signal. A successful control cannot rule it out.
+        if ending in ('Child status: 126', 'Child status: 127'):
+            raise RuntimeError(f"Check the solver executable ({ending}): {shlex.join(map(str, command))}")
+        if any(f"({sig})" in ending for sig in
+               ('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGKILL', 'SIGUSR1', 'SIGUSR2')):
+            raise RuntimeError(f"Interrupted solver run ({ending}): {shlex.join(map(str, command))}")
+        return 'failed', runtime, ending
+
     def run_capped(self, config, instance, seed, captime, timemode="cpu"):
         """Return (min(T, captime), T <= captime) using runsolver's timing report."""
+        if self.coup:
+            return self._coup_attempt(config, instance, seed, captime, timemode)
+
         if not math.isfinite(captime) or captime <= 0:
             raise ValueError("captime must be positive and finite")
         if timemode not in ("cpu", "wall-clock"):
@@ -364,6 +498,24 @@ class Solver():
             raise RuntimeError(f"Invalid runsolver time {runtime} for {instance}")
         return min(runtime, captime), runtime <= captime
 
+    def _coup_attempt(self, config, instance, seed, captime, timemode):
+        status, runtime, detail = self.execute(config, instance, seed, captime, timemode)
+        if status == 'solved':
+            return min(runtime, captime), runtime <= captime
+        if status == 'timeout':
+            return captime, False
+
+        command = shlex.join(map(str, self._command(config, instance, seed, captime, timemode)))
+        if self.interrupted is not None and self.interrupted():
+            raise RuntimeError(f"Interrupted solver run ({detail}): {command}")
+        self.failures += 1
+        message = f"No verdict ({detail}, {runtime:g} s), no observation: {command}"
+        print(message, file=sys.stderr, flush=True)
+        if self.failure_log is not None:
+            with open(self.failure_log, 'a', encoding='utf-8') as log:
+                log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        raise FailedRun(message, runtime)
+
     def dorun(self, config, instance, seed, captime, timemode="cpu"):
         """Numeric capped runtime for callers that do not use completion flags."""
         return self.run_capped(config, instance, seed, captime, timemode)[0]
@@ -379,8 +531,11 @@ class Solver():
             params.append(parameter)
         return params
 
-    def sample_best_neighbour(self, config, model, rng=None):
-        """Score one-parameter neighbours by their ensemble mean (Section 3.6)."""
+    def sample_best_neighbour(self, config, model, rng=None, exclude=()):
+        """Score one-parameter neighbours by their ensemble mean (Section 3.6).
+
+        Neighbours whose config_key is in exclude do not compete.
+        """
         if rng is None:
             rng = np.random.default_rng()
         neighbours = []
@@ -411,7 +566,8 @@ class Solver():
                 # ConfigSpace copies the vector and updates active children on assignment.
                 neighbour = copy(config)
                 neighbour[hp] = value
-                neighbours.append(neighbour)
+                if not exclude or config_key(neighbour, self.name) not in exclude:
+                    neighbours.append(neighbour)
 
         if not neighbours:
             return None

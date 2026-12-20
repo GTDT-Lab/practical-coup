@@ -4,9 +4,11 @@ from unittest.mock import Mock, call, patch
 
 import ConfigSpace as CS
 import numpy as np
+from scipy.stats import spearmanr
 
 from model import Model
 from solver import Solver
+from utils import config_key
 
 
 class ModelTests(unittest.TestCase):
@@ -30,6 +32,7 @@ class ModelTests(unittest.TestCase):
                 params, data = args
                 self.assertEqual(params['objective'], 'reg:squarederror')
                 self.assertEqual(params['max_depth'], 3)
+                self.assertEqual(params['learning_rate'], .3)
                 self.assertEqual(params['nthread'], 1)
                 self.assertEqual(kwargs['num_boost_round'], 100)
                 # The unobserved configuration supplies neither a target nor a start.
@@ -71,6 +74,35 @@ class ModelTests(unittest.TestCase):
             self.assertAlmostEqual(model.predict(config), np.mean(batch[:, i], dtype=float))
         np.testing.assert_equal(np.random.get_state(), state)
 
+    def test_default_settings_fit_a_known_signal_and_separate_neighbours(self):
+        # A learning rate too small for 100 rounds compresses the predictions
+        # and gives most neighbours of a configuration the same score.
+        solver = Solver('lingeling', 'unused', seed=73)
+        space = solver.configspace
+        names = list(space)
+        weights = np.random.default_rng(1).normal(size=len(names))
+        # Categorical entries of a vector are indices. Scale them all to [0, 1].
+        sizes = np.array([max(1, len(getattr(space[name], 'choices', 'ab')) - 1) for name in names])
+
+        def truth(config):
+            return float(1 / (1 + np.exp(-1.5 * weights @ (config.get_array() / sizes - .5))))
+
+        train = space.sample_configuration(size=150)
+        fresh = space.sample_configuration(size=200)
+        records = {i: {'config': c, 'runtimes': {0: truth(c)}} for i, c in enumerate(train)}
+        model = Model(lambda t: t, names, num_models=10, seed=5)
+        model.train(records)
+        target = [truth(c) for c in fresh]
+        predicted = model.predict(fresh)
+        self.assertGreater(spearmanr(predicted, target)[0], .78)
+        self.assertGreater(np.polyfit(target, predicted, 1)[0], .4)
+        recorder = Mock()
+        recorder.predict.side_effect = model.predict
+        for config in train[:5]:
+            solver.sample_best_neighbour(config, recorder, rng=np.random.default_rng(3))
+            scores = model.predict(recorder.predict.call_args.args[0])
+            self.assertGreater(len(np.unique(scores)), .8 * len(scores))
+
     def test_proposal_uses_percentile_to_continue_and_mean_to_choose(self):
         model = Model(lambda t: 1 / t, ['x'], num_models=3, num_trees=1, seed=7)
         rng = np.random.default_rng(5)
@@ -93,9 +125,45 @@ class ModelTests(unittest.TestCase):
             result = model.propose(self.records, solver, rng, candidates, num_best_configs=1)
         self.assertIs(result, random)
         candidates.sample_configuration.assert_called_once_with(size=10000)
+        existing = {config_key(config) for config in self.configs[:3]}
         self.assertEqual(solver.sample_best_neighbour.call_args_list, [
-            call(config, model, rng=rng) for config in [self.configs[2], first, second]
+            call(config, model, rng=rng, exclude=existing)
+            for config in [self.configs[2], first, second]
         ])
+
+    def test_exhausted_search_pool_returns_no_proposal(self):
+        model = Model(lambda t: 1 / t, ['x'], num_models=1, num_trees=1, seed=7)
+        rng = np.random.default_rng(5)
+        solver, pool = Mock(), Mock()
+        solver.sample_best_neighbour.return_value = None
+        # The model prefers small x, where every configuration is present.
+        with patch.object(model, 'predict', lambda configs: np.array([-c['x'] for c in configs])):
+            pool.sample_configuration.return_value = [self.configs[i] for i in (2, 1, 7, 5, 7, 0)]
+            result = model.propose(self.records, solver, rng, pool, num_random_configs=6)
+            self.assertIs(result, self.configs[5])
+            pool.sample_configuration.return_value = [self.configs[i] for i in (2, 1, 2)]
+            result = model.propose(self.records, solver, rng, pool, num_random_configs=3)
+            self.assertIsNone(result)
+            self.assertIsNone(model.propose(self.records, solver, rng, pool, num_random_configs=0))
+
+    def test_configuration_key_ignores_parameter_order(self):
+        self.assertEqual(config_key({'a': 1, 'b': 2}), config_key({'b': 2, 'a': 1}))
+
+    def test_final_choice_skips_changes_overridden_by_plain(self):
+        solver = Solver('lingeling', 'unused')
+        start = solver.configspace.get_default_configuration()
+        start['plain'] = 1
+        redundant = deepcopy(start)
+        redundant['locs'] = 123
+        novel = deepcopy(start)
+        novel['probe'] = 0
+        pool = Mock()
+        pool.sample_configuration.return_value = [redundant, novel]
+        model = Model(lambda t: 0, [], seed=3)
+        with patch.object(model, 'train', return_value=[]), \
+                patch.object(model, 'predict', return_value=np.array([.9, .1])):
+            proposal = model.propose({0: {'config': start}}, solver, None, pool, num_random_configs=2)
+        self.assertIs(proposal, novel)
 
     def test_default_search_starts_at_ten_highest_current_means(self):
         records = {i: {'config': c, 'runtimes': {0: 12 - i}}

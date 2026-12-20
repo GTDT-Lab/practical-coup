@@ -4,6 +4,7 @@ import math
 import os
 import time
 import warnings
+from bisect import bisect_right
 from contextlib import contextmanager
 from copy import deepcopy
 
@@ -11,7 +12,7 @@ import numpy as np
 from ConfigSpace import Configuration
 
 from bounds import gamma, kl, kl_lower, kl_upper, radius
-from solver import input_identity
+from solver import for_coup, input_identity, run_with_retries
 from utils import choose_max, safe_save
 
 
@@ -24,6 +25,23 @@ class _Interrupted(Exception):
     """An interruption at a point from which the current round can resume."""
 
 
+def _space_signature(space):
+    # ConfigSpace 1.2.2 can compare unequal to its own pickle round trip,
+    # especially for conditional spaces. Vector positions also need to match.
+    return tuple(space.keys()), space.to_serialized_dict()
+
+
+def _settings_signature(settings):
+    def signature(config):
+        if isinstance(config, Configuration):
+            return _space_signature(config.config_space), dict(config)
+        return config
+
+    fixed = settings['fixed']
+    return dict(settings, start=signature(settings['start']),
+                fixed=None if fixed is None else [signature(c) for c in fixed])
+
+
 class COUP:
     """Full COUP by default. Supply fixed_configs for simple COUP.
 
@@ -32,21 +50,26 @@ class COUP:
     rerun uses the same pair and must reveal more of the same runtime.
     """
 
-    STATE_VERSION = 3
+    STATE_VERSION = 6
     _bounds = ('U_hat', 'F_hat', 'U_hat_ucb', 'U_hat_lcb', 'F_hat_lcb', 'UCB', 'LCB')
     _history = ('i_stars', 'epsilon_stars', 'epsilon_fulls', 'gammas', 'random_counts',
                 'observation_times_wallclock', 'observation_times_cpu')
     _fields = _bounds + _history + (
         'seed', 'n', 'r', 'k', 'm', 'configs', 'is_from_random_sample',
-        'total_cpu_time', 'rerun_conflicts', 'pending', 'add_pending',
+        'total_cpu_time', 'total_capped_time', 'failed_cpu_time', 'failed_wallclock_time',
+        'rerun_conflicts', 'pending', 'add_pending',
     )
 
     def __init__(self, solver, instances, u, delta=.01, n0=50, k0=1, state=None,
                  start_config=None, savepath=None, usemodel=True, oldaddcond=False,
-                 maxseed=100_000_000, *, seed=None, fixed_configs=None, utility_id=None):
+                 maxseed=100_000_000, *, seed=None, fixed_configs=None, utility_id=None,
+                 started_at=None):
+        self._clock = time.monotonic() if started_at is None else started_at
+        self._limits = (math.inf, math.inf)
         if state and state.get('version') != self.STATE_VERSION:
-            raise ValueError("Incompatible COUP checkpoint. Legacy runs lack verified "
-                             "input identities and cannot be resumed. Use a new run ID.")
+            raise ValueError("Incompatible COUP checkpoint. Legacy runs lack verified input "
+                             "identities or used different selection, solver or reporting rules, "
+                             "and cannot be resumed. Use a new run ID.")
         if (state or savepath is not None) and not utility_id:
             raise ValueError("Provide a stable utility_id including parameters to save or resume COUP")
         if not 0 < delta < 1 or k0 != 1 or not isinstance(n0, int) or n0 < 1:
@@ -56,7 +79,7 @@ class COUP:
         if int(maxseed) != maxseed or not 0 < maxseed <= 2**63 - 1:
             raise ValueError("maxseed must be a positive integer within int64 range")
 
-        self.solver = solver
+        self.solver = for_coup(solver)
         self._spaces = {}
         self.instances = tuple(instances)
         if not self.instances:
@@ -77,19 +100,32 @@ class COUP:
             delta=delta, n0=n0, maxseed=self.maxseed, model=self.usemodel,
             fixed=fixed_configs, start=start_config,
         )
-        self._clock = time.monotonic()
         if state:
-            if state['settings'] != self._settings or (seed is not None and seed != state['seed']):
+            if (_settings_signature(state['settings']) != _settings_signature(self._settings)
+                    or (seed is not None and seed != state['seed'])):
                 raise ValueError("Run settings differ from the checkpoint. Use the original "
                                  "arguments or a new run ID.")
             state = deepcopy(state)
             for field in self._fields:
                 setattr(self, field, state[field])
-            self._elapsed = state['wallclock_time']
+            # Rebind the original vectors to the current solver's space.
+            # All stored configurations share one space. Check it just once.
+            verified = None
+            for i, record in self.configs.items():
+                config = record['config']
+                if isinstance(config, Configuration):
+                    if config.config_space is not verified:
+                        self._check_space(config.config_space)
+                        verified = config.config_space
+                    record['config'] = Configuration(self.solver.configspace,
+                                                     vector=config.get_array().copy(), config_id=i)
+            self._limits = state['limits']
+            self._elapsed = state['wallclock_time'] + self.failed_wallclock_time
             return
 
         self.seed = np.random.SeedSequence(seed).entropy
-        self._elapsed = self.total_cpu_time = 0.0
+        self._elapsed = self.total_cpu_time = self.total_capped_time = 0.0
+        self.failed_cpu_time = self.failed_wallclock_time = 0.0
         self.n = self.r = self.rerun_conflicts = 0
         self.pending = []
         self.add_pending = False
@@ -130,20 +166,24 @@ class COUP:
         rng = np.random.default_rng(self._key(_EVALUATE, i, j))
         return int(rng.integers(len(self.instances))), int(rng.integers(self.maxseed))
 
+    def _check_space(self, space):
+        current = self.solver.configspace
+        if space is not current and _space_signature(space) != _space_signature(current):
+            raise ValueError("Configuration does not match the solver's parameter space")
+
     def _insert(self, config, source):
         i = self.n
         if isinstance(config, Configuration):
             # Store the vector and one shared space, not a new parameter
             # graph and sampler state for every candidate in the checkpoint.
-            space = self.configs[0]['config'].config_space if i else self.solver.configspace
-            if config.config_space != space:
-                raise ValueError("Configuration does not match the solver's parameter space")
-            config = Configuration(space, vector=config.get_array().copy(), config_id=i)
+            self._check_space(config.config_space)
+            config = Configuration(self.solver.configspace, vector=config.get_array().copy(), config_id=i)
         else:
             config = deepcopy(config)
             config.config_id = i
         self.configs[i] = dict(config=config, source=source, runtimes={}, completed={},
-                               pairs=[], utility_sum=0.0, compensation=0.0)
+                               pairs=[], utility_sum=0.0, compensation=0.0,
+                               reruns=0, failures=0)
         self.is_from_random_sample.append(source == 'random')
         self.m[i], self.k[i] = 0, 1
         for name in self._bounds:
@@ -179,11 +219,15 @@ class COUP:
         if self.simple:
             raise ValueError("The set of configurations in simple COUP is fixed")
         additions = self.n - self.n0 - (self.configs[0]['source'] == 'prescribed')
+        proposal = None
         if self.usemodel and additions % 2 == 0:
             with self._external_call():
                 proposal = self._propose()
+        if proposal is not None:
             self._insert(proposal, 'model')
         else:
+            # Even if the model pool was exhausted, draw independently.
+            # Rejecting repeats here would bias the sample used for gamma.
             self._insert(self._random_config(self.random_count), 'random')
         for i in range(self.n - 1):
             if self.m[i]:
@@ -208,7 +252,11 @@ class COUP:
         self.U_hat_lcb[i] = kl_lower(self.U_hat[i], a)
         self.U_hat_ucb[i] = kl_upper(self.U_hat[i], a)
         self.UCB[i] = self.U_hat_ucb[i]
-        self.LCB[i] = self.U_hat_lcb[i] - self._utility(self.k[i]) * (1 - self.F_hat_lcb[i])
+        # Utilities are nonnegative, so zero is always a valid lower bound.
+        # Every uninformative bound then ties at zero, where i_star prefers
+        # the best observed mean to a configuration without data.
+        self.LCB[i] = max(0.0, self.U_hat_lcb[i]
+                          - self._utility(self.k[i]) * (1 - self.F_hat_lcb[i]))
 
     def select(self):
         """Select once per round. Empty challenger groups contribute no index."""
@@ -218,9 +266,13 @@ class COUP:
             return [max(range(self.n), key=lambda i: (self.UCB[i], -self.m[i]))]
         first = int(np.argmax(self.U_hat))
         selected = [first]
-        for random in (True, False):
+        # Model proposals compete for the third pull and every other candidate
+        # for the second. That includes a prescribed start. It is not an
+        # independent draw, so it stays out of the random count and epsilon,
+        # but alone in the third group it would be pulled in every round.
+        for proposals in (False, True):
             group = (i for i in range(self.n)
-                     if self.is_from_random_sample[i] == random and i != first)
+                     if (self.configs[i]['source'] == 'model') == proposals and i != first)
             best = max(group, key=lambda i: (self.UCB[i], -self.m[i]), default=None)
             if best is not None:
                 selected.append(best)
@@ -238,15 +290,23 @@ class COUP:
         jobs.append(self.m[i])
         return dict(i=i, cap=cap, jobs=jobs, observations=[])
 
-    def _observe(self, pull):
+    def _observe(self, pull, stop):
         i, cap = pull['i'], pull['cap']
         j = pull['jobs'][len(pull['observations'])]
         config = self.configs[i]
         pair = config['pairs'][j] if j < self.m[i] else self._pair(i, j)
         index, seed = pair
+
+        def failed(cpu, elapsed):
+            config['failures'] += 1
+            self.failed_cpu_time += cpu
+            self.failed_wallclock_time += elapsed
+            if stop():
+                raise _Interrupted
+
         with self._external_call():
-            runtime, completed = self.solver.run_capped(
-                config['config'], self.instances[index], seed, cap)
+            runtime, completed = run_with_retries(
+                self.solver, config['config'], self.instances[index], seed, cap, on_failure=failed)
             if not (0 <= runtime <= cap and (completed or runtime == cap)):
                 raise ValueError("Solver returned an inconsistent capped observation")
         if j < self.m[i] and runtime <= self.k[i]:
@@ -256,7 +316,13 @@ class COUP:
                 warnings.warn("Inconsistent rerun timing. The fixed-runtime assumption "
                               "does not hold for this trace.", RuntimeWarning)
             self.rerun_conflicts += 1
-        self.total_cpu_time += runtime
+        # These diagnostics count returned calls, including a completed
+        # prefix of a pending pull. Resumption must not count them again.
+        if j < self.m[i]:
+            config['reruns'] += 1
+        measured = getattr(self.solver, 'last_cpu_time', None)
+        self.total_cpu_time += runtime if measured is None else measured
+        self.total_capped_time += runtime
         pull['observations'].append((pair, float(runtime), bool(completed)))
 
     def _apply(self, pull):
@@ -311,7 +377,7 @@ class COUP:
 
     @property
     def wallclock_time(self):
-        return self._elapsed + time.monotonic() - self._clock
+        return self._elapsed + (time.monotonic() - self._clock) - self.failed_wallclock_time
 
     def _report(self):
         i = self.i_star
@@ -321,13 +387,22 @@ class COUP:
         self.gammas.append(self.gamma)
         self.random_counts.append(self.random_count)
         self.observation_times_cpu.append(self.total_cpu_time)
-        self.observation_times_wallclock.append(self.wallclock_time)
+        # The initial incumbent is available without any solver observations.
+        self.observation_times_wallclock.append(self.wallclock_time if len(self.i_stars) > 1 else 0.0)
+
+    @property
+    def eligible_reports(self):
+        """Keep overruns for a longer restart, but never report them early."""
+        cpu, elapsed = self._limits
+        return min(bisect_right(self.observation_times_cpu, cpu),
+                   bisect_right(self.observation_times_wallclock, elapsed))
 
     def guarantee(self):
-        """Return the last complete report, even during a pull or an addition."""
-        report = dict(i_star=self.i_stars[-1], epsilon=self.epsilon_stars[-1])
+        """Return the last report completed within both cumulative budgets."""
+        j = self.eligible_reports - 1
+        report = dict(i_star=self.i_stars[j], epsilon=self.epsilon_stars[j])
         if not self.simple:
-            report['gamma'] = self.gammas[-1]
+            report['gamma'] = self.gammas[j]
         return report
 
     def get_configuration(self, i):
@@ -348,7 +423,7 @@ class COUP:
             while len(pull['observations']) < len(pull['jobs']):
                 if stop():
                     return False
-                self._observe(pull)
+                self._observe(pull, stop)
             self._apply(pull)
             self.pending.pop(0)
 
@@ -368,7 +443,8 @@ class COUP:
         if not self._settings['utility']:
             raise ValueError("Provide a stable utility_id at initialization to create a checkpoint")
         state = {key: getattr(self, key) for key in self._fields}
-        state.update(version=self.STATE_VERSION, settings=self._settings,
+        state.update(version=self.STATE_VERSION, settings=self._settings, method='coup',
+                     limits=self._limits, eligible_reports=self.eligible_reports,
                      n0=self.n0, k0=self.k0, wallclock_time=self.wallclock_time,
                      epsilon_primes=self.epsilon_stars)
         return state
@@ -382,9 +458,28 @@ class COUP:
                 f"CPU={self.total_cpu_time:.3f}s elapsed={self.wallclock_time:.3f}s")
 
     def optimize(self, max_cpu_time=math.inf, max_wallclock_time=math.inf, savemod=50,
-                 printmod=50, *, max_rounds=None, interrupted=lambda: False):
-        """Run to cumulative time/round limits. Return the last complete report."""
+                 printmod=50, *, max_rounds=None, interrupted=lambda: False,
+                 save_interval=None):
+        """Run to cumulative time/round limits. Return the last complete report.
+
+        Save every savemod rounds. With save_interval, also save once that
+        many seconds have passed since the last save, within a round if needed.
+        """
+        if not (max_cpu_time >= 0 and max_wallclock_time >= 0):
+            raise ValueError("Time budgets must be nonnegative")
+        self._limits = (max_cpu_time, max_wallclock_time)
+        saved = time.monotonic()
+
+        def save():
+            nonlocal saved
+            self.save_state()
+            saved = time.monotonic()
+
         def stop():
+            # A run can resume from the state at any call of this function,
+            # so a round that takes hours can be saved before it is complete.
+            if save_interval is not None and time.monotonic() - saved >= save_interval:
+                save()
             return (interrupted() or self.total_cpu_time >= max_cpu_time
                     or self.wallclock_time >= max_wallclock_time)
 
@@ -393,7 +488,7 @@ class COUP:
                 if not self.step(stop):
                     break
                 if savemod and self.r % savemod == 0:
-                    self.save_state()
+                    save()
                 if printmod and self.r % printmod == 0:
                     print(self.message(), flush=True)
         except _Interrupted:

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from solver import Solver, input_identity
+from solver import Solver, for_coup, input_identity, run_with_retries
 from utils import safe_save, u_to_str
 
 
@@ -29,7 +29,11 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
     """Validate each distinct incumbent on fresh runs, scoring timeouts zero."""
     if not instances:
         raise ValueError("No instances to validate")
-    incumbents = list(dict.fromkeys(state["i_stars"]))
+    coup = state.get("method") == "coup"
+    if coup:
+        solver = for_coup(solver)
+    end = state["eligible_reports"] if coup else None
+    incumbents = list(dict.fromkeys(state["i_stars"][:end]))
     configs = {i: state["configs"][i]["config"] for i in incumbents}
     u_fn, u_params = utility
     # Check the complete training pool before reading cached scores or writing
@@ -56,6 +60,8 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
         "pool": pool, "inputs": identity,
         "training_seed": state.get("seed"), "training_version": state.get("version"),
     }
+    if coup:
+        settings["protocol"] = "coup-common-seeds-retry-v1"
     params = {i: dict(config) for i, config in configs.items()}
     scores = {}
     if os.path.exists(savepath) and not overwrite:
@@ -75,11 +81,15 @@ def validate(state, instances, captime, savepath, *, solver, utility, seed, over
     for i, config in configs.items():
         if i in scores:
             continue
-        rng = _validation_rng(seed, 1, int(i))
+        # Reuse the same fresh pairs across COUP incumbents, never for selection.
+        rng = _validation_rng(seed, 1) if coup else _validation_rng(seed, 1, int(i))
         utilities = []
         for j, instance in enumerate(instances):
             solver_seed = int(rng.integers(100_000_000))
-            t, completed = solver.run_capped(config, instance, solver_seed, captime)
+            if coup:
+                t, completed = run_with_retries(solver, config, instance, solver_seed, captime)
+            else:
+                t, completed = solver.run_capped(config, instance, solver_seed, captime)
             score = u_fn(t, **u_params) if completed else 0.0
             utilities.append(score)
             print(f"Validating config {i} on instance {j + 1}/{len(instances)} "
@@ -106,13 +116,15 @@ if __name__ == "__main__":
         run_args = pickle.load(file)
 
     runsolver = args.runsolver or getattr(run_args, 'runsolver', '../runsolver/runsolverx64/runsolver')
-    solver = Solver(run_args.solver, runsolver, seed=args.seed)
     pool = sorted(os.path.join(run_args.instancedir, f) for f in os.listdir(run_args.instancedir)
                   if f.endswith(".cnf"))
     instances = sample_instances(pool, args.max_num_instances, args.seed)
 
     with (run_dir / "training_data.p").open("rb") as file:
         state = pickle.load(file)
+    solver = Solver(run_args.solver, runsolver, seed=args.seed, coup=state.get("method") == "coup")
+    if solver.coup:
+        solver.failure_log = run_dir / "validation_failures.txt"
     if "incumbent_id" in state and "i_stars" not in state:
         state['i_stars'] = [state['incumbent_id']]
     elif "smac" in args.runid and "version" not in state:
@@ -122,3 +134,6 @@ if __name__ == "__main__":
     validate(state, instances, args.captime, validation_savepath, solver=solver,
              utility=run_args.u, seed=args.seed, overwrite=args.overwrite, instance_pool=pool)
     print(f"Finished validation for {args.runid}. Data saved to {validation_savepath}.")
+    if solver.failures:
+        print(f"Warning: {solver.failures} failed validation attempts excluded. "
+              f"See {solver.failure_log}.")

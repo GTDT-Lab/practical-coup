@@ -7,7 +7,8 @@ reports an incumbent and bounds on its performance.
 ## Installation and tests
 
 Run these commands from the repository root in a fresh Python environment.
-The pinned dependencies were tested with Python 3.12.
+Use Python 3.11 or later for `hashlib.file_digest`. The pinned dependencies
+were tested with Python 3.12.
 
 ```sh
 python -m pip install -r requirements-coup.txt
@@ -49,10 +50,33 @@ python validate.py coup_lingeling_SWGCP_seed0 --seed=98 --captime=3 --max_num_in
 ```
 
 Validation has its own budget. The example runs each distinct incumbent
-on up to 10 instances with a three-second cap per run. The paper's larger
-experiments used 24 hours of training and up to 200 validation instances
-with a 60-second cap. Use the same validation protocol for all methods in
-a comparison.
+reported within the training budget on up to 10 instances with a three-second
+cap per run. The paper's larger experiments used 24 hours of training and
+up to 200 validation instances with a 60-second cap.
+
+### COUP budgets and plots
+
+By default `coup_runner.py` allows 24 hours (`--max_wallclock_time=86400`)
+across invocations. This includes setup, input checks, solver launches,
+model fitting and checkpointing. Time between invocations and time spent
+on failed attempts are excluded. `--max_cpu_time` optionally limits measured
+solver CPU time, including timeout overruns. The checkpoint records this as
+`total_cpu_time` and the sum of capped runtimes as `total_capped_time`.
+Both include reruns at higher caps and exclude failed attempts.
+
+For a wall-time plot, read `data/<runid>/training_data.p` as `state` and
+`validation_data.p` as `scores`. A round can finish over budget and remain
+in the checkpoint for a longer restart. Use only the eligible reports.
+
+```python
+end = state["eligible_reports"]
+times = state["observation_times_wallclock"][:end]
+utilities = [scores[i] for i in state["i_stars"][:end]]
+```
+
+At each cutoff use the last report at or before that time. The initial
+choice is available at time zero. Use `observation_times_cpu` for a separate
+solver CPU plot.
 
 ### Optional SMAC comparison
 
@@ -102,7 +126,10 @@ calibration protocol or deliberately regenerate the samples with `--overwrite`.
   `--dont_use_default_config` is set. Use `--load_start_config_from_file PATH`
   to include a preselected configuration instead. A prescribed start adds
   one candidate to the initial sample. It can win but never counts toward
-  the random sample used for gamma.
+  the random sample used for gamma. It competes with the independent draws
+  for the second pull of a round. Only model proposals compete for the third.
+  The start file maps a solver name and the name of the instance directory
+  to a configuration.
 - **Simple COUP (Algorithm 2).** Call
   `COUP(solver, instances, u, fixed_configs=configs)` in Python. This keeps
   the supplied set fixed, chooses one configuration by upper bound per round
@@ -115,30 +142,68 @@ corrects the lower bound. Validation gives timeouts zero. For SMAC and
 Hyperband, when a step or PAR deadline equals the run cap, only completed
 runs earn credit at that deadline.
 
-The proposal model uses 100 bootstrap models with 100 boosting rounds and
-maximum depth 3. Each bootstrap draws twice the current configuration count,
-with replacement, from configurations with observations. Local searches
-start at the ten best observed capped means (or all if fewer). Neighbors and
-the final proposal compete on ensemble mean, while continuation compares the
-ensemble's 95th percentiles. These scores only guide proposals.
+The proposal model uses 100 bootstrap models with 100 boosting rounds,
+maximum depth 3 and learning rate 0.3. Each bootstrap draws twice the current
+configuration count, with replacement, from configurations with observations.
+Local searches start at the ten best observed capped means (or all if fewer).
+Each search picks the eligible neighbor with the highest ensemble mean.
+It takes the first available step, then continues only if the ensemble's
+95th percentile strictly improves. The final choice maximizes the ensemble
+mean over eligible search endpoints and 10,000 separately drawn candidates.
+
+COUP excludes known equivalents of existing configurations from the
+neighbors and final choice. The comparison accounts for options reset by Lingeling
+CSSC14's `--plain=1` and three real-valued parameters parsed as integers
+by ACLib's Glucose-Syrup. Other distinct settings can still have the same
+behavior. If the entire search pool is exhausted, COUP uses the next
+independent random draw for that slot. Like any other independent draw,
+it may repeat by chance and counts toward gamma. Model scores only guide
+proposals.
+
+## Checking solvers and retrying failed runs
+
+Before an experiment, run `python check_solver.py SOLVER INSTANCE...` for
+every solver on the machines that will be used, with a satisfiable instance,
+an unsatisfiable instance and one that exceeds `--captime`. It prints how each
+run is classified. `--random N` adds random configurations.
+
+When a solver finishes with valid timing but neither a verdict nor a timeout,
+COUP training and validation retry the same configuration, instance, seed
+and cap, up to three attempts in total per invocation. Each failed attempt
+adds no observation and is logged to `solver_failures.txt` during training
+or `validation_failures.txt` during validation in the run directory. Training
+records the excluded time in `failed_cpu_time` and `failed_wallclock_time`.
+
+After three failures training saves a checkpoint with the call pending
+and stops. Investigate before resuming. Validation keeps the scores of
+fully evaluated incumbents. Suspected launch failures, unexplained kills,
+contradictory verdicts and malformed timing reports stop the run immediately.
 
 ## Reproducibility and interruptions
 
 `--seed` determines separate streams for configuration draws, evaluation,
 bootstrapping, neighborhood search and the model's candidate pool. Each
-configuration introduction gets its own evaluation sequence. A cap increase
+configuration introduction gets its own evaluation sequence. Glucose requires
+a positive floating-point seed, so logical seed zero is passed to Glucose
+as `0.5`. Other seeds and solvers are unchanged. A cap increase
 reuses the recorded instance and solver seed for each unfinished run. The
 analysis assumes the same underlying runtime on a rerun. Physical CPU times
 can vary. Check `rerun_conflicts` for runs that subsequently finish at or below
-a cap they previously exceeded. A zero count cannot rule out all timing noise.
+a cap they previously exceeded. The checkpoint stores counts of `reruns`
+and `failures` per configuration across invocations, including finished calls
+in a pending pull. A zero conflict count cannot rule out all timing noise.
 
-Reports include the initial choice and one entry per complete round. The last
-entry in each of `i_stars`, `epsilon_stars`, `gammas` and `random_counts` belongs
-to the same report, before any subsequent addition. Epsilon bounds the gap
+Reports include the initial choice and one entry per complete round. Entries
+at the same index in `i_stars`, `epsilon_stars`, `gammas` and `random_counts`
+describe the same report, before any subsequent addition. Epsilon bounds the gap
 to the best random draw. Gamma bounds the probability that a fresh random
 draw improves on the incumbent by more than epsilon. The additional
 `epsilon_fulls` comparison includes all proposals. Bounds are recomputed at
 the current configuration count, so either gap bound can increase.
+
+The incumbent maximizes the lower bound clipped at zero. Ties favor the
+highest observed capped mean, then the earliest candidate. For upper-bound
+ties COUP prefers fewer observations, then the earliest candidate.
 
 Repeat a COUP training command with the same run ID and settings to resume
 `data/<runid>/training_data.p`. Increase the cumulative time limit if it was
@@ -151,8 +216,32 @@ training checkpoint.
 For resumable runs with a custom Python utility, supply a stable `utility_id`
 that identifies both the function and its parameters.
 
+Ctrl+C and SIGUSR1 (where available) ask `coup_runner.py` to stop at a
+safe point before the next solver call. SIGTERM also requests termination
+of the active runsolver process, allowing it up to five seconds to shut
+down. Interrupted calls stay pending for the next invocation. The runner
+saves and prints the last complete report within budget when it stops.
+
+For Slurm, request an early warning in the batch script, for example
+`#SBATCH --signal=B:USR1@300`, and end the script with
+`exec python coup_runner.py ...` so the runner itself receives batch
+signals. Allow time for a long solver call or model proposal and for
+writing the checkpoint. Slurm can send the warning early.
+
+The runner saves every `--savemod` rounds and at the next safe point
+after `--save_interval` seconds (default 600), even within a round.
+A long operation can delay a save beyond that interval. After a hard
+kill the runner repeats any work since the last successful checkpoint.
+
+Each invocation of `coup_runner.py` appends a line to
+`data/<runid>/invocations.jsonl` with the time, host, command, round reached,
+the versions of Python and the main packages, and a digest of the COUP source
+files. A resumed run warns if the digest or a version has changed since the
+previous invocation.
+
 Validation samples without replacement from the training pool using separate
-random streams, even when both commands use the same seed. Keep
+random streams, even when both commands use the same seed. Only COUP uses
+the same instance and solver seed pairs for every incumbent. Keep
 `validation_data.p.settings` with the scores. If validation settings or
 incumbent parameters change, use a new run or explicitly recompute validation
 with `validate.py RUNID --overwrite`.

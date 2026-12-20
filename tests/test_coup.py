@@ -13,6 +13,7 @@ import numpy as np
 from bounds import kl_lower, kl_upper, radius
 from coup import COUP
 from solver import Solver
+from utils import config_key
 
 
 class Synthetic:
@@ -47,6 +48,55 @@ def fixed(solver, n=2, **kwargs):
 
 
 class AlgorithmTests(unittest.TestCase):
+    def test_real_spaces_round_trip_starts_and_resume_with_new_draws(self):
+        for name in ('Spear-32_1.2.1', 'cryptominisat', 'lingeling', 'glucose_static'):
+            def build(start=None, state=None, simple=False):
+                solver = Solver(name, 'unused', seed=37)
+                solver.input_identity = lambda _: 'fixed'
+                solver.run_capped = lambda *args: (.3, True)
+                if simple:
+                    return algorithm(solver, fixed_configs=[start], state=state)
+                return algorithm(solver, n0=2, start_config=start, state=state)
+
+            space = Solver(name, 'unused', seed=42).configspace
+            for start in (space.get_default_configuration(), space.sample_configuration(), None):
+                with self.subTest(name=name, prescribed=start is not None):
+                    loaded = pickle.loads(pickle.dumps(start))
+                    full = build(loaded)
+                    full.step()
+                    saved = pickle.loads(pickle.dumps(full.get_state()))
+                    resumed = build(start, saved)
+                    for run in (full, resumed):
+                        run.add_new_config()
+                        run.step()
+                    self.assertEqual(resumed.guarantee(), full.guarantee())
+                    self.assertEqual(resumed.configs, full.configs)
+                    if start is not None:
+                        with self.assertRaisesRegex(ValueError, 'settings'):
+                            build(space.sample_configuration(), saved)
+                        fixed_state = pickle.loads(pickle.dumps(build(start, simple=True).get_state()))
+                        self.assertEqual(build(loaded, fixed_state, simple=True).n, 1)
+
+    def test_resume_checks_the_space_even_without_a_prescribed_start(self):
+        saved = pickle.loads(pickle.dumps(algorithm().get_state()))
+        other = Synthetic()
+        other.configspace = CS.ConfigurationSpace({'x': (1, 200)}, seed=43)
+        with self.assertRaisesRegex(ValueError, 'parameter space'):
+            algorithm(other, state=saved)
+
+    def test_exhausted_search_uses_next_unfiltered_independent_draw(self):
+        c = algorithm(usemodel=True)
+        control = algorithm()
+        with patch.object(c, '_propose', return_value=None) as propose:
+            for _ in range(2):
+                c.add_new_config()
+                control.add_new_config()
+        propose.assert_called_once()
+        self.assertEqual(c.random_count, 5)
+        for i in (3, 4):
+            self.assertEqual(c.configs[i]['source'], 'random')
+            self.assertEqual(c.get_configuration(i), control.get_configuration(i))
+
     def test_initial_report_and_singleton(self):
         c = algorithm(n0=1)
         self.assertEqual(c.guarantee(), {'i_star': 0, 'epsilon': 0, 'gamma': 1})
@@ -109,13 +159,15 @@ class AlgorithmTests(unittest.TestCase):
                 self.assertEqual(c.F_hat[i], fraction)
                 a = math.log(36 * c.n**2 * c.m[i]**2 * (1 + math.log2(c.k[i]))**2 / c.delta) / c.m[i]
                 self.assertAlmostEqual(c.UCB[i], kl_upper(mean, a), places=12)
-                self.assertAlmostEqual(c.LCB[i], kl_lower(mean, a)
-                                       - utility(c.k[i]) * (1 - kl_lower(fraction, a)), places=12)
+                self.assertAlmostEqual(c.LCB[i], max(0, kl_lower(mean, a) - utility(c.k[i])
+                                                     * (1 - kl_lower(fraction, a))), places=12)
             self.assertEqual(c.LCB[c.i_star], max(c.LCB))
             self.assertEqual(c.epsilon_full, max([0] + [c.UCB[i] - max(c.LCB)
                                                        for i in range(c.n) if i != c.i_star]))
         self.assertGreaterEqual(max(c.k.values()), 4)
         self.assertEqual(c.rerun_conflicts, 0)
+        # Early bounds were clipped at zero. By now all are informative.
+        self.assertGreater(min(c.LCB), 0)
 
     def test_mixed_completion_and_timeout_at_equal_observed_time(self):
         c = fixed(Synthetic())
@@ -152,7 +204,9 @@ class AlgorithmTests(unittest.TestCase):
         c.U_hat[:] = [.7, .9, .3, .2]
         c.UCB[:] = [.95, .99, .8, .7]
         c.LCB[:] = [.85, .2, .1, 0]
-        self.assertEqual(c.select(), [1, 2, 0])
+        # The start competes with the draws for the second pull. Without
+        # a model proposal there is no third pull.
+        self.assertEqual(c.select(), [1, 0])
         self.assertEqual(c.i_star, 0)
         self.assertAlmostEqual(c.epsilon_star, .14)
         c.LCB[1] = .87
@@ -161,18 +215,82 @@ class AlgorithmTests(unittest.TestCase):
         c.U_hat[0] = 1
         self.assertEqual(c.select(), [0, 1])
 
+    def test_only_model_proposals_compete_for_the_third_pull(self):
+        s = Synthetic()
+        start = s.configspace.get_default_configuration()
+        with patch.object(COUP, '_propose', return_value=start):
+            c = algorithm(s, usemodel=True, start_config=start)
+            c.add_new_config()
+            c.add_new_config()
+            c.add_new_config()
+        self.assertEqual([record['source'] for record in c.configs.values()],
+                         ['prescribed', 'random', 'random', 'random', 'model', 'random', 'model'])
+        c.U_hat[:] = [.7, .9, .3, .2, .1, .1, .1]
+        c.UCB[:] = [.95, .99, .8, .7, .5, .6, .4]
+        self.assertEqual(c.select(), [1, 0, 4])
+        c.UCB[0] = .75
+        self.assertEqual(c.select(), [1, 2, 4])
+        # The best observed mean is pulled first, whatever its group.
+        c.U_hat[4] = 1
+        self.assertEqual(c.select(), [4, 1, 6])
+        self.assertEqual(c.random_count, 4)
+
+    def test_poor_prescribed_start_is_not_pulled_in_every_round(self):
+        # The start never finishes within 64 seconds. The other candidates do.
+        def runtime(config, instance, seed):
+            return 100 if config.config_id == 0 else (config['x'] + instance + seed) % 17 / 2
+
+        for usemodel in (False, True):
+            with self.subTest(usemodel=usemodel):
+                s = Synthetic(runtime)
+                start = s.configspace.get_default_configuration()
+                with patch.object(COUP, '_propose', lambda optimizer: optimizer.get_configuration(1)):
+                    c = algorithm(s, n0=5, usemodel=usemodel, start_config=start)
+                    c.optimize(max_rounds=300, printmod=0)
+                self.assertEqual(c.r, 300)
+                self.assertEqual(c.configs[0]['source'], 'prescribed')
+                # It shares the second pull with five to six draws.
+                self.assertLess(c.m[0], c.r / 4)
+                self.assertLess(c.m[0], max(c.m.values()))
+                self.assertFalse(c.is_from_random_sample[0])
+                sources = [record['source'] for record in c.configs.values()]
+                self.assertEqual(c.random_count, sources.count('random'))
+
     def test_n_increase_recomputes_current_bounds_without_intersections(self):
         c = algorithm(Synthetic(lambda *_: .5), n0=3)
         c.step()
         n = c.n
         old_mean = c.U_hat.copy()
-        old_lcb = c.LCB.copy()
+        old_lower = c.U_hat_lcb.copy()
         c.add_new_config()
         np.testing.assert_array_equal(c.U_hat[:n], old_mean)
-        self.assertLess(c.LCB[0], old_lcb[0])
+        self.assertLess(c.U_hat_lcb[0], old_lower[0])
         a = radius(n + 1, 1, 1, c.delta)
-        self.assertAlmostEqual(c.LCB[0], 2 * math.exp(-a) - 1)
+        self.assertAlmostEqual(c.U_hat_lcb[0], math.exp(-a))
+        self.assertAlmostEqual(c.F_hat_lcb[0], math.exp(-a))
+        # One sample gives 2 exp(-a) - 1 < 0, which is clipped.
+        self.assertEqual(c.LCB[0], 0)
         self.assertEqual((c.LCB[-1], c.UCB[-1]), (0, 1))
+
+    def test_lower_bound_is_clipped_and_reports_name_candidates_with_data(self):
+        s = Synthetic()
+        start = s.configspace.get_default_configuration()
+        runs = dict(draws=algorithm(n0=8), start=algorithm(s, n0=8, start_config=start),
+                    simple=fixed(Synthetic(), 6))
+        for name, c in runs.items():
+            with self.subTest(name=name):
+                self.assertEqual(c.i_stars, [0])
+                for _ in range(60):
+                    c.step()
+                    self.assertGreater(c.m[c.i_stars[-1]], 0)
+                    self.assertGreaterEqual(min(c.LCB), 0)
+                    self.assertLessEqual(c.epsilon_fulls[-1], 1)
+        # While every bound is zero, the best observed mean is reported.
+        solver = Synthetic(lambda config, *_: float(config.config_id == 0))
+        c = COUP(solver, range(43), lambda t: 1 - t / 2, n0=3, usemodel=False, seed=5528)
+        c.step()
+        self.assertEqual((c.m, list(c.U_hat), list(c.LCB)), ({0: 1, 1: 1, 2: 0}, [.5, 1, 0], [0, 0, 0]))
+        self.assertEqual(c.i_stars, [0, 1])
 
     def test_model_draw_has_fresh_stream_and_cannot_shift_random_draws(self):
         def propose(optimizer):
@@ -247,6 +365,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(c.r, 2)
         self.assertEqual(c.total_cpu_time, 3.5)
         self.assertEqual(c.m[0], 1)
+        self.assertEqual(c.configs[0]['reruns'], 1)
         self.assertEqual(len(c.pending[0]['observations']), 1)
         self.assertEqual(last, c.guarantee())
         resumed = fixed(s, state=self.checkpoint())
@@ -254,6 +373,8 @@ class CheckpointTests(unittest.TestCase):
         full = fixed(Synthetic(lambda *_: 1.5))
         full.optimize(max_rounds=30)
         self.assert_same(resumed, full)
+        self.assertEqual(sum(r['reruns'] for r in resumed.configs.values()),
+                         len(s.calls) - sum(resumed.m.values()))
         self.assertEqual(s.calls, full.solver.calls)
 
     def test_interrupted_mid_round_returns_last_report_without_reselection(self):
@@ -315,11 +436,39 @@ class CheckpointTests(unittest.TestCase):
             self.assert_same(c, resumed)
         self.assertEqual(checkpoint['m'], {0: 1, 1: 0})
 
+    def test_timed_save_within_a_round_resumes_like_an_uninterrupted_run(self):
+        full = algorithm(n0=2)
+        full.optimize(max_rounds=40)
+        c = algorithm(n0=2)
+        snapshots = []
+        with patch.object(c, 'save_state', side_effect=lambda: snapshots.append(c.get_state())):
+            c.optimize(max_rounds=40, savemod=0, save_interval=0)
+        self.assert_same(full, c)
+        # One save before each solver call and each addition, and a final one.
+        self.assertGreater(len(snapshots), len(c.solver.calls))
+        within = [s for s in snapshots if s['pending'] and s['pending'][0]['observations']]
+        adding = [s for s in snapshots if s['add_pending']]
+        self.assertTrue(within and adding)
+        # A run killed without warning resumes from the last such save.
+        for snapshot in (within[0], within[len(within) // 2], adding[0], adding[-1]):
+            resumed = algorithm(n0=2, state=snapshot)
+            resumed.optimize(max_rounds=40)
+            self.assert_same(full, resumed)
+        # Without an interval only the rounds and the end of the run are saved.
+        quiet = algorithm(n0=2)
+        with patch.object(quiet, 'save_state') as save:
+            quiet.optimize(max_rounds=40, savemod=20)
+        self.assertEqual(save.call_count, 3)
+        with patch.object(quiet, 'save_state') as save:
+            quiet.optimize(max_rounds=80, savemod=0, printmod=0, save_interval=3600)
+        self.assertEqual(save.call_count, 1)
+
     def test_old_or_mismatched_checkpoint_rejected(self):
         with self.assertRaisesRegex(ValueError, "Legacy"):
             algorithm(state={'r': 8})
-        with self.assertRaisesRegex(ValueError, "Legacy"):
-            algorithm(state={'version': 2})
+        for version in (2, 3):
+            with self.assertRaisesRegex(ValueError, "Legacy"):
+                algorithm(state={'version': version})
         snapshot = algorithm().get_state()
         for kwargs in (dict(n0=8), dict(seed=33), dict(delta=.5), dict(utility_id='other')):
             with self.assertRaisesRegex(ValueError, 'settings'):
@@ -361,6 +510,10 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(resumed.random_counts, [1, 1, 1, 2, 2])
         self.assertEqual([record['source'] for record in resumed.configs.values()],
                          ['random', 'model', 'random', 'model', 'random'])
+        # With a constant utility the model cannot rank anything. The second
+        # proposal must still differ from the first and from every draw.
+        keys = [config_key(record['config']) for record in resumed.configs.values()]
+        self.assertEqual(len(set(keys)), len(keys))
 
 
 if __name__ == '__main__':
