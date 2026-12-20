@@ -254,6 +254,21 @@ the versions of Python and the main packages, and a digest of the COUP source
 files. A resumed run warns if the digest or a version has changed since the
 previous invocation.
 
+### Resuming validation
+
+COUP saves each validation result, timeout or skip in
+`data/<runid>/validation_data.p.partial` while an incumbent is in progress.
+It also saves the number of failed attempts on the current pair. Repeat the
+same validation command after an interruption. The first unfinished pair
+keeps its original instance, seed and remaining retries. A call interrupted
+before its result was saved can run again. Use one validator per run ID.
+
+Only complete incumbent means appear in `validation_data.p`. The validator
+removes the partial file after publishing the score and skip records.
+Existing complete COUP scores with matching settings and skip records remain
+usable. Keep the partial file alongside them when moving an unfinished run.
+Other methods still resume at the first unfinished incumbent.
+
 Validation samples without replacement from the training pool using separate
 random streams, even when both commands use the same seed. Only COUP uses
 the same scheduled instance and solver seed pairs for every incumbent. Keep
